@@ -968,6 +968,47 @@ ApplicationWindow {
     ListModel { id: sceneInstances }
     NativeProjectStore { id: projectStore }
 
+    Dialog {
+        id: updateDialog
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: 420
+        title: "Outlaw Forge Updates"
+        modal: true
+        closePolicy: nativeUpdater.busy ? Popup.NoAutoClose : Popup.CloseOnEscape
+        contentItem: ColumnLayout {
+            Label {
+                Layout.fillWidth: true
+                text: nativeUpdater.message
+                wrapMode: Text.WordWrap
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: nativeUpdater.available && window.projectDirty
+                text: "Save your project before installing the update."
+                wrapMode: Text.WordWrap
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                Button {
+                    text: "Close"
+                    enabled: !nativeUpdater.busy
+                    onClicked: updateDialog.close()
+                }
+                Button {
+                    text: "Download and Install"
+                    visible: nativeUpdater.available
+                    enabled: !nativeUpdater.busy && !window.projectDirty
+                    onClicked: nativeUpdater.install()
+                }
+            }
+        }
+    }
+    Connections {
+        target: nativeUpdater
+        function onInstallerStarted() { window.close() }
+    }
+
     onClosing: function(close) {
         if (projectDirty && hasProjectState()) {
             close.accepted = false
@@ -1155,6 +1196,14 @@ ApplicationWindow {
                     id: settingsMenu
                     title: "Settings"
                     MenuItem { text: "Show build plate grid"; checkable: true; checked: window.gridVisible; onTriggered: window.gridVisible = checked }
+                    MenuItem {
+                        text: "Check for Updates..."
+                        visible: nativeUpdater.supported
+                        onTriggered: {
+                            updateDialog.open()
+                            nativeUpdater.check()
+                        }
+                    }
                 }
             }
             Shortcut { sequence: "Ctrl+S"; onActivated: window.saveCurrentNativeProject() }

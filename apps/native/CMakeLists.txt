@@ -8,7 +8,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
-find_package(Qt6 6.6 REQUIRED COMPONENTS Quick Quick3D QuickControls2 CorePrivate)
+find_package(Qt6 6.6 REQUIRED COMPONENTS Quick Quick3D QuickControls2 CorePrivate Network)
 
 # The native mesh Boolean phase uses a pinned, offline-at-runtime solid kernel.
 # FetchContent verifies the archive so clean builds cannot silently drift.
@@ -43,6 +43,8 @@ qt_standard_project_setup(REQUIRES 6.6)
 
 qt_add_executable(outlaw-forge-native
     src/main.cpp
+    src/NativeUpdater.h
+    src/NativeUpdater.cpp
     src/NativeProjectStore.h
     src/NativeProjectStore.cpp
     resources/icons.qrc
@@ -67,12 +69,14 @@ qt_add_qml_module(outlaw-forge-native
 )
 
 target_link_libraries(outlaw-forge-native PRIVATE
+    Qt6::Network
     Qt6::Quick
     Qt6::Quick3D
     Qt6::QuickControls2
     Qt6::CorePrivate
     manifold
 )
+target_compile_definitions(outlaw-forge-native PRIVATE OUTLAW_NATIVE_VERSION="${PROJECT_VERSION}")
 
 target_include_directories(outlaw-forge-native PRIVATE src/third_party)
 

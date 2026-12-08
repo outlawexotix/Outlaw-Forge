@@ -1,6 +1,6 @@
 # Outlaw Forge Native Application
 
-The Qt Quick 3D application is a local mesh workbench. It has no geometry API, HTTP client, or service startup requirement. Add multiple STL, OBJ, or limited 3MF files as separate scene models, then inspect, transform, repair, auto-orient, cut, split, simplify, or combine them with solid Boolean operations. These operations and STL export run in the native process. Source files remain unchanged. Save Project and Open Project persist and restore scene instances and the geometry revisions they use in a self-contained `.oforge` project folder.
+The Qt Quick 3D application is a local mesh workbench that runs without a geometry service. Internet access is used only when you check for or download an update. Add multiple STL, OBJ, or limited 3MF files as separate scene models, then inspect, transform, repair, auto-orient, cut, split, simplify, or combine them with solid Boolean operations. These operations and STL export run in the native process. Source files remain unchanged. Save Project and Open Project persist and restore scene instances and the geometry revisions they use in a self-contained `.oforge` project folder.
 
 The viewport uses a right-handed Z-up scene measured in millimetres. It includes a configurable rectangular build plate, lighting, camera controls, Top/Front/Right/Isometric views, an orientation gizmo, instance selection, hide/remove/duplicate, non-destructive transforms, and placement controls. Arrange Build Plate packs visible instances largest-first with a user-selected gap and validates the entire layout before changing transforms. Center Selected recentres one visible instance. Both preserve model orientation and keep hidden instances untouched. Bed dimensions are session settings and are not saved in the project manifest yet. The File, Edit, View, Window, and Settings menus contain the matching native actions.
 
@@ -18,7 +18,26 @@ Geometry tools:
 
 ## Build
 
-Requirements: CMake 3.21+, a C++20 compiler, and Qt 6.6+ with Quick, Quick 3D, Quick Controls 2, and CorePrivate.
+Requirements: CMake 3.21+, a C++20 compiler, and Qt 6.6+ with Quick, Quick 3D, Quick Controls 2, CorePrivate, and Network.
+
+### Windows installer and updates
+
+Build the x64 application into a clean runtime output directory using
+`-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=<absolute path>`. The build deploys Qt and
+the compiler runtime beside the executable. Compile the installer with Inno Setup 6:
+
+```powershell
+ISCC.exe /DAppVersion=0.1.0 '/DPayload=C:\path\to\deployed-runtime' '/OC:\path\to\output' apps/native/installer/OutlawForgeNative.iss
+```
+
+Use the version in `CMakeLists.txt` for `AppVersion`. Publish the installer
+as `OutlawForgeNative-<version>-win-x64-Setup.exe` on a public GitHub release
+tagged `native-v<version>`. **Settings > Check for Updates** checks recent
+stable native releases on demand. A newer installer is downloaded
+only when the user selects **Download and Install**, and must match the size and
+SHA-256 digest returned by GitHub. Save any changes before starting the installer.
+
+### Building from source
 
 The first CMake configure fetches the pinned Manifold 3.5.1 source archive and verifies its SHA-256. Manifold is built statically into the native executable, so the app has no network requirement at runtime. Its Apache-2.0 license is included in `THIRD_PARTY_LICENSE-Manifold.txt`.
 
