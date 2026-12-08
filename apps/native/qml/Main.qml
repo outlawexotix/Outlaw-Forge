@@ -5,6 +5,7 @@ import QtQuick.Effects
 import QtQuick3D
 import QtQuick.Dialogs
 import OutlawForge.NativeTypes 1.0
+import "BooleanScenePlan.js" as BooleanScenePlan
 
 ApplicationWindow {
     id: window
@@ -38,6 +39,8 @@ ApplicationWindow {
     property string pendingImportUrl: ""
     property bool restoringInstanceState: false
     property bool restoringProjectGeometry: false
+    property var pendingSimplification: null
+    property var pendingBoolean: null
     property string pendingProjectParent: ""
     property string pendingProjectAction: ""
     property url pendingProjectImportUrl
@@ -755,16 +758,42 @@ ApplicationWindow {
             return
         }
         const derived = createDerivedGeometry()
-        const result = sourceGeometry.simplifyMesh(simplifyReduction.value, derived.geometry)
-        if (result.error) {
+        pendingSimplification = {
+            instanceId: sourceRow.instanceId,
+            geometryKey: derived.key,
+            rowName: sourceRow.name
+        }
+        if (!meshOperations.simplify(sourceGeometry, derived.geometry, simplifyReduction.value)) {
+            pendingSimplification = null
             destroyDerivedGeometry(derived.key)
-            statusLabel.text = result.error
+            statusLabel.text = "A mesh operation is already running. Wait for it to finish first."
+            return false
+        }
+        statusLabel.text = `Simplifying ${sourceRow.name}...`
+        return true
+    }
+
+    function finishSimplification(result) {
+        const pending = pendingSimplification
+        pendingSimplification = null
+        if (!pending)
+            return
+        if (result.error || result.cancelled) {
+            destroyDerivedGeometry(pending.geometryKey)
+            statusLabel.text = result.error || result.message || "Simplification was cancelled."
             return
         }
-        sceneInstances.setProperty(sourceIndex, "geometryKey", derived.key)
-        sceneInstances.setProperty(sourceIndex, "name", `${sourceRow.name} - simplified`)
-        sceneInstances.setProperty(sourceIndex, "piece", "derived")
-        setInstanceSelected(sourceIndex)
+        const activeIndex = findInstanceIndex(pending.instanceId)
+        if (activeIndex < 0) {
+            destroyDerivedGeometry(pending.geometryKey)
+            statusLabel.text = "The selected object was removed before simplification completed."
+            return
+        }
+        const finalGeometry = geometryForKey(pending.geometryKey)
+        sceneInstances.setProperty(activeIndex, "geometryKey", pending.geometryKey)
+        sceneInstances.setProperty(activeIndex, "name", `${pending.rowName} - simplified`)
+        sceneInstances.setProperty(activeIndex, "piece", "derived")
+        setInstanceSelected(activeIndex)
         refreshMeshAnalysis()
         statusLabel.text = `Local simplification: ${result.sourceTriangles} to ${result.triangles} triangles (${Number(result.actualReductionPercent).toFixed(1)}% reduction; ${Number(result.requestedReductionPercent).toFixed(0)}% requested). Source mesh retained as its earlier revision.`
         markProjectDirty()
@@ -800,85 +829,134 @@ ApplicationWindow {
                     || booleanOperand.currentIndex >= booleanOperandOptions.length)))
             return false
         const firstIndex = selectedInstanceIndex
-        const firstRow = sceneInstances.get(firstIndex)
-        const firstInstanceId = firstRow.instanceId
+        const firstRow = Object.assign({}, sceneInstances.get(firstIndex))
         const operands = booleanUsesMultiSelection
             ? booleanOperandOptions
             : [booleanOperandOptions[booleanOperand.currentIndex]]
-        const consumedInstanceIds = operands.map(operand => sceneInstances.get(operand.instanceIndex).instanceId)
-        const firstGeometry = geometryForKey(firstRow.geometryKey)
-        let currentGeometry = firstGeometry
-        let currentOffset = Qt.vector3d(firstRow.offsetX, firstRow.offsetY, firstRow.offsetZ)
-        let currentRotation = Qt.vector3d(firstRow.rotationX, firstRow.rotationY, firstRow.rotationZ)
-        let currentScale = Qt.vector3d(firstRow.scaleX, firstRow.scaleY, firstRow.scaleZ)
-        const intermediateResults = []
+        const operandRows = []
         for (const operand of operands) {
-            const secondRow = sceneInstances.get(operand.instanceIndex)
-            const secondGeometry = geometryForKey(secondRow.geometryKey)
-            const resultGeometry = createDerivedGeometry()
-            const result = currentGeometry.booleanMesh(secondGeometry, booleanOperation.currentText.toLowerCase(),
-                resultGeometry.geometry,
-                currentOffset, currentRotation, currentScale,
-                Qt.vector3d(secondRow.offsetX, secondRow.offsetY, secondRow.offsetZ),
-                Qt.vector3d(secondRow.rotationX, secondRow.rotationY, secondRow.rotationZ),
-                Qt.vector3d(secondRow.scaleX, secondRow.scaleY, secondRow.scaleZ))
-            if (result.error) {
-                destroyDerivedGeometry(resultGeometry.key)
-                for (const intermediate of intermediateResults)
-                    destroyDerivedGeometry(intermediate.key)
-                statusLabel.text = result.error
-                return false
-            }
-            intermediateResults.push(resultGeometry)
-            currentGeometry = resultGeometry.geometry
-            currentOffset = Qt.vector3d(0, 0, 0)
-            currentRotation = Qt.vector3d(0, 0, 0)
-            currentScale = Qt.vector3d(1, 1, 1)
+            operandRows.push(Object.assign({}, sceneInstances.get(operand.instanceIndex)))
         }
-        const finalGeometry = intermediateResults[intermediateResults.length - 1]
-        const previousGeometryKey = firstRow.geometryKey
-        const activeIndex = findInstanceIndex(firstInstanceId)
-        if (activeIndex < 0) {
-            for (const intermediate of intermediateResults)
-                destroyDerivedGeometry(intermediate.key)
-            statusLabel.text = "The active input was removed before the operation could be committed."
+        pendingBoolean = {
+            firstInstanceId: firstRow.instanceId,
+            firstRow: firstRow,
+            previousGeometryKey: firstRow.geometryKey,
+            operation: booleanOperation.currentText,
+            operands: operandRows,
+            operandIndex: 0,
+            currentGeometryKey: firstRow.geometryKey,
+            currentOffset: Qt.vector3d(firstRow.offsetX, firstRow.offsetY, firstRow.offsetZ),
+            currentRotation: Qt.vector3d(firstRow.rotationX, firstRow.rotationY, firstRow.rotationZ),
+            currentScale: Qt.vector3d(firstRow.scaleX, firstRow.scaleY, firstRow.scaleZ),
+            consumedInstanceIds: [firstRow.instanceId].concat(operandRows.map(row => row.instanceId)),
+            intermediateResults: []
+        }
+        return startNextBooleanStep()
+    }
+
+    function startNextBooleanStep() {
+        if (!pendingBoolean)
+            return false
+        const pending = pendingBoolean
+        if (pending.operandIndex >= pending.operands.length) {
+            commitBooleanResult()
+            return true
+        }
+        const secondRow = pending.operands[pending.operandIndex]
+        const currentGeometry = geometryForKey(pending.currentGeometryKey)
+        const secondGeometry = geometryForKey(secondRow.geometryKey)
+        const output = createDerivedGeometry()
+        pending.intermediateResults.push(output)
+        const accepted = meshOperations.boolean(currentGeometry, secondGeometry, output.geometry,
+            pending.operation.toLowerCase(), pending.currentOffset, pending.currentRotation, pending.currentScale,
+            Qt.vector3d(secondRow.offsetX, secondRow.offsetY, secondRow.offsetZ),
+            Qt.vector3d(secondRow.rotationX, secondRow.rotationY, secondRow.rotationZ),
+            Qt.vector3d(secondRow.scaleX, secondRow.scaleY, secondRow.scaleZ))
+        if (!accepted) {
+            cleanupPendingBoolean()
+            statusLabel.text = "A mesh operation is already running. Wait for it to finish first."
             return false
         }
-        sceneInstances.setProperty(activeIndex, "geometryKey", finalGeometry.key)
-        sceneInstances.setProperty(activeIndex, "name", `${firstRow.name} - ${booleanOperation.currentText}`)
-        sceneInstances.setProperty(activeIndex, "piece", "derived")
-        sceneInstances.setProperty(activeIndex, "offsetX", 0)
-        sceneInstances.setProperty(activeIndex, "offsetY", 0)
-        sceneInstances.setProperty(activeIndex, "offsetZ", 0)
-        sceneInstances.setProperty(activeIndex, "rotationX", 0)
-        sceneInstances.setProperty(activeIndex, "rotationY", 0)
-        sceneInstances.setProperty(activeIndex, "rotationZ", 0)
-        sceneInstances.setProperty(activeIndex, "scaleX", 1)
-        sceneInstances.setProperty(activeIndex, "scaleY", 1)
-        sceneInstances.setProperty(activeIndex, "scaleZ", 1)
-        const removedGeometryKeys = []
-        const removeIndices = []
-        for (const id of consumedInstanceIds) {
-            const index = findInstanceIndex(id)
-            if (index >= 0 && id !== firstInstanceId)
-                removeIndices.push(index)
+        statusLabel.text = `${pending.operation} mesh operation is running...`
+        return true
+    }
+
+    function cleanupPendingBoolean() {
+        if (!pendingBoolean)
+            return
+        for (const output of pendingBoolean.intermediateResults)
+            destroyDerivedGeometry(output.key)
+        pendingBoolean = null
+    }
+
+    function finishBooleanStep(result) {
+        if (!pendingBoolean)
+            return
+        if (result.error || result.cancelled) {
+            const message = result.error || result.message || "Boolean operation was cancelled."
+            cleanupPendingBoolean()
+            statusLabel.text = message
+            return
         }
-        removeIndices.sort((a, b) => b - a)
-        for (const index of removeIndices) {
-            removedGeometryKeys.push(sceneInstances.get(index).geometryKey)
+        const pending = pendingBoolean
+        const latest = pending.intermediateResults[pending.intermediateResults.length - 1]
+        pending.operandIndex += 1
+        if (pending.operandIndex < pending.operands.length) {
+            pending.currentGeometryKey = latest.key
+            pending.currentOffset = Qt.vector3d(0, 0, 0)
+            pending.currentRotation = Qt.vector3d(0, 0, 0)
+            pending.currentScale = Qt.vector3d(1, 1, 1)
+            startNextBooleanStep()
+            return
+        }
+        commitBooleanResult()
+    }
+
+    function commitBooleanResult() {
+        const pending = pendingBoolean
+        if (!pending || pending.intermediateResults.length === 0)
+            return
+        const finalGeometry = pending.intermediateResults[pending.intermediateResults.length - 1]
+        const sceneRows = []
+        for (let index = 0; index < sceneInstances.count; ++index)
+            sceneRows.push(sceneInstances.get(index))
+        const commitPlan = BooleanScenePlan.planBooleanCommit(
+            sceneRows, pending.firstInstanceId, pending.consumedInstanceIds,
+            finalGeometry.key, pending.operation)
+        if (commitPlan.error) {
+            const message = commitPlan.error
+            cleanupPendingBoolean()
+            statusLabel.text = message
+            return false
+        }
+        const replacement = commitPlan.replacementRow
+        const activeIndex = commitPlan.replacementIndex
+        for (const property of ["geometryKey", "name", "piece", "offsetX", "offsetY", "offsetZ",
+                                "rotationX", "rotationY", "rotationZ", "scaleX", "scaleY", "scaleZ"])
+            sceneInstances.setProperty(activeIndex, property, replacement[property])
+        for (const index of commitPlan.removeIndices)
             sceneInstances.remove(index)
-        }
-        const updatedActiveIndex = findInstanceIndex(firstInstanceId)
+        const updatedActiveIndex = findInstanceIndex(pending.firstInstanceId)
         setInstanceSelected(updatedActiveIndex)
-        for (let i = 0; i < intermediateResults.length - 1; ++i)
-            destroyDerivedGeometry(intermediateResults[i].key)
-        releaseUnreferencedDerivedGeometry(previousGeometryKey)
-        for (const key of removedGeometryKeys)
+        for (let i = 0; i < pending.intermediateResults.length - 1; ++i)
+            destroyDerivedGeometry(pending.intermediateResults[i].key)
+        releaseUnreferencedDerivedGeometry(pending.previousGeometryKey)
+        for (const key of commitPlan.removedGeometryKeys)
             releaseUnreferencedDerivedGeometry(key)
+        const operation = pending.operation
+        const operandCount = pending.operands.length
+        pendingBoolean = null
         refreshMeshAnalysis()
-        statusLabel.text = `${booleanOperation.currentText} complete: ${finalGeometry.geometry.triangleCount} triangles. Combined ${operands.length + 1} objects; the input objects were consumed.`
+        statusLabel.text = `${operation} complete: ${finalGeometry.geometry.triangleCount} triangles. Combined ${operandCount + 1} objects; the input objects were consumed.`
         markProjectDirty()
         return true
+    }
+
+    function finishMeshOperation(result) {
+        if (pendingSimplification)
+            finishSimplification(result)
+        else if (pendingBoolean)
+            finishBooleanStep(result)
     }
 
     function applyPlaneSlice() {
@@ -3298,6 +3376,49 @@ ApplicationWindow {
                 onRejected: if (window.pendingProjectAction) unsavedProjectDialog.open()
             }
 
+            Connections {
+                target: meshOperations
+                function onFinished(result) { window.finishMeshOperation(result) }
+            }
+
+            Dialog {
+                id: meshOperationDialog
+                parent: Overlay.overlay
+                title: "Processing mesh"
+                modal: true
+                visible: meshOperations.busy
+                width: 460
+                closePolicy: Popup.NoAutoClose
+                standardButtons: Dialog.NoButton
+                contentItem: ColumnLayout {
+                    spacing: 12
+                    Label {
+                        Layout.fillWidth: true
+                        text: meshOperations.stage
+                        color: "#e8e1d7"
+                        wrapMode: Text.WordWrap
+                    }
+                    ProgressBar {
+                        Layout.fillWidth: true
+                        from: 0
+                        to: 100
+                        value: meshOperations.progress
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: "Cancel discards the result and leaves the current scene unchanged. The solid kernel may finish its current calculation before stopping."
+                        color: "#aaa69d"
+                        font.pixelSize: 10
+                        wrapMode: Text.WordWrap
+                    }
+                    Button {
+                        Layout.alignment: Qt.AlignRight
+                        text: "Cancel operation"
+                        onClicked: meshOperations.cancel()
+                    }
+                }
+            }
+
             Dialog {
                 id: booleanDialog
                 parent: Overlay.overlay
@@ -3398,6 +3519,7 @@ ApplicationWindow {
                 parent: Overlay.overlay
                 title: window.unsavedActionTitle()
                 modal: true
+                width: 560
                 standardButtons: Dialog.NoButton
                 contentItem: ColumnLayout {
                     Label {

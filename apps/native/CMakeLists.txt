@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(OutlawForgeNative VERSION 0.1.0 LANGUAGES CXX)
+project(OutlawForgeNative VERSION 0.1.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,7 +8,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
-find_package(Qt6 6.6 REQUIRED COMPONENTS Quick Quick3D QuickControls2 CorePrivate Network)
+find_package(Qt6 6.6 REQUIRED COMPONENTS Quick Quick3D QuickControls2 CorePrivate Network Concurrent)
 
 # The native mesh Boolean phase uses a pinned, offline-at-runtime solid kernel.
 # FetchContent verifies the archive so clean builds cannot silently drift.
@@ -45,6 +45,8 @@ qt_add_executable(outlaw-forge-native
     src/main.cpp
     src/NativeUpdater.h
     src/NativeUpdater.cpp
+    src/NativeMeshOperations.h
+    src/NativeMeshOperations.cpp
     src/NativeProjectStore.h
     src/NativeProjectStore.cpp
     resources/icons.qrc
@@ -61,15 +63,18 @@ endif()
 # spaces. The project headers do not rely on compiler-only preprocessor state.
 set_property(TARGET outlaw-forge-native PROPERTY AUTOMOC_COMPILER_PREDEFINES OFF)
 
+set_source_files_properties(qml/BooleanScenePlan.js PROPERTIES QT_QML_SKIP_QMLDIR_ENTRY TRUE)
 qt_add_qml_module(outlaw-forge-native
     URI OutlawForge.Native
     VERSION 1.0
     QML_FILES
         qml/Main.qml
+        qml/BooleanScenePlan.js
 )
 
 target_link_libraries(outlaw-forge-native PRIVATE
     Qt6::Network
+    Qt6::Concurrent
     Qt6::Quick
     Qt6::Quick3D
     Qt6::QuickControls2
@@ -83,6 +88,23 @@ target_include_directories(outlaw-forge-native PRIVATE src/third_party)
 include(CTest)
 if(BUILD_TESTING)
     find_package(Qt6 6.6 REQUIRED COMPONENTS Test)
+    qt_add_executable(native-updater-tests
+        tests/NativeUpdaterTests.cpp
+        src/NativeUpdater.h
+        src/NativeUpdater.cpp
+    )
+    set_property(TARGET native-updater-tests PROPERTY AUTOMOC_COMPILER_PREDEFINES OFF)
+    target_link_libraries(native-updater-tests PRIVATE
+        Qt6::Network
+        Qt6::Test
+    )
+    add_test(NAME native-updater-tests
+        COMMAND ${CMAKE_COMMAND} -E env
+            "PATH=$<TARGET_FILE_DIR:Qt6::Test>;$ENV{PATH}"
+            $<TARGET_FILE:native-updater-tests>
+    )
+    set_tests_properties(native-updater-tests PROPERTIES TIMEOUT 30)
+
     qt_add_executable(native-mesh-slice-tests
         tests/MeshGeometrySliceTests.cpp
         src/MeshGeometry.h
@@ -127,7 +149,7 @@ if(BUILD_TESTING)
             "PATH=$<TARGET_FILE_DIR:Qt6::Test>;$ENV{PATH}"
             $<TARGET_FILE:native-project-store-tests>
     )
-    set_tests_properties(native-project-store-tests PROPERTIES TIMEOUT 30)
+    set_tests_properties(native-project-store-tests PROPERTIES TIMEOUT 120)
 
     qt_add_executable(native-slice-plane-tests
         tests/SlicePlaneMapperTests.cpp

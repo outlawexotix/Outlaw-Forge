@@ -14,7 +14,6 @@
 #include <QVersionNumber>
 
 namespace {
-constexpr qint64 maximumInstallerSize = 256 * 1024 * 1024;
 const QString releasePath = QStringLiteral("/outlawexotix/Outlaw-Forge/releases/download/");
 
 QNetworkRequest requestFor(const QUrl &url)
@@ -25,6 +24,59 @@ QNetworkRequest requestFor(const QUrl &url)
     request.setTransferTimeout(30000);
     return request;
 }
+}
+
+NativeUpdaterSupport::Selection NativeUpdaterSupport::selectUpdate(const QJsonArray &releases,
+                                                                    const QString &installedVersion)
+{
+    static const QRegularExpression tagPattern(QStringLiteral(R"(^native-v(\d+\.\d+\.\d+)$)"));
+    QJsonObject newestRelease;
+    QString newestVersion;
+    for (const auto &entry : releases) {
+        const auto candidate = entry.toObject();
+        if (candidate.value("draft").toBool() || candidate.value("prerelease").toBool())
+            continue;
+        const auto match = tagPattern.match(candidate.value("tag_name").toString());
+        if (match.hasMatch() && QVersionNumber::fromString(match.captured(1))
+                > QVersionNumber::fromString(newestVersion)) {
+            newestRelease = candidate;
+            newestVersion = match.captured(1);
+        }
+    }
+
+    Selection selection;
+    if (newestVersion.isEmpty())
+        return selection;
+
+    selection.version = newestVersion;
+    if (QVersionNumber::fromString(newestVersion) <= QVersionNumber::fromString(installedVersion)) {
+        selection.status = SelectionStatus::UpToDate;
+        return selection;
+    }
+
+    const QString tag = newestRelease.value("tag_name").toString();
+    const QString filename = QStringLiteral("OutlawForgeNative-%1-win-x64-Setup.exe").arg(newestVersion);
+    static const QRegularExpression digestPattern(QStringLiteral("^sha256:([0-9a-fA-F]{64})$"));
+    const QUrl expectedUrl(QStringLiteral("https://github.com") + releasePath + tag + '/' + filename);
+    for (const auto &entry : newestRelease.value("assets").toArray()) {
+        const auto asset = entry.toObject();
+        const QString digest = asset.value("digest").toString();
+        const auto digestMatch = digestPattern.match(digest);
+        const qint64 size = asset.value("size").toInteger();
+        const QUrl url(asset.value("browser_download_url").toString());
+        if (asset.value("name").toString() != filename || !digestMatch.hasMatch()
+            || size <= 0 || size > maximumInstallerSize || url != expectedUrl)
+            continue;
+        selection.status = SelectionStatus::UpdateAvailable;
+        selection.filename = filename;
+        selection.url = url;
+        selection.digest = QByteArray::fromHex(digestMatch.captured(1).toLatin1());
+        selection.size = size;
+        return selection;
+    }
+
+    selection.status = SelectionStatus::InvalidInstaller;
+    return selection;
 }
 
 bool NativeUpdater::supported() const
@@ -65,54 +117,30 @@ void NativeUpdater::check()
             return;
         }
 
-        static const QRegularExpression tagPattern(QStringLiteral(R"(^native-v(\d+\.\d+\.\d+)$)"));
         const auto listing = QJsonDocument::fromJson(reply->readAll());
         if (!listing.isArray()) {
             finish(tr("GitHub returned an invalid release listing."));
             return;
         }
-        QJsonObject release;
-        QString version;
-        for (const auto &entry : listing.array()) {
-            const auto candidate = entry.toObject();
-            if (candidate.value("draft").toBool() || candidate.value("prerelease").toBool())
-                continue;
-            const auto match = tagPattern.match(candidate.value("tag_name").toString());
-            if (match.hasMatch() && QVersionNumber::fromString(match.captured(1)) > QVersionNumber::fromString(version)) {
-                release = candidate;
-                version = match.captured(1);
-            }
-        }
-        if (version.isEmpty()) {
+        const auto selection = NativeUpdaterSupport::selectUpdate(listing.array(), QCoreApplication::applicationVersion());
+        if (selection.status == NativeUpdaterSupport::SelectionStatus::NoNativeRelease) {
             finish(tr("No public native release is available yet."));
             return;
         }
-        const QString tag = release.value("tag_name").toString();
         const QString installed = QCoreApplication::applicationVersion();
-        if (QVersionNumber::fromString(version) <= QVersionNumber::fromString(installed)) {
+        if (selection.status == NativeUpdaterSupport::SelectionStatus::UpToDate) {
             finish(tr("Version %1 is up to date.").arg(installed));
             return;
         }
-
-        const QString filename = QStringLiteral("OutlawForgeNative-%1-win-x64-Setup.exe").arg(version);
-        static const QRegularExpression digestPattern(QStringLiteral("^sha256:[0-9a-fA-F]{64}$"));
-        for (const auto &entry : release.value("assets").toArray()) {
-            const auto asset = entry.toObject();
-            const QString digest = asset.value("digest").toString();
-            const auto size = asset.value("size").toInteger();
-            const QUrl url(asset.value("browser_download_url").toString());
-            if (asset.value("name").toString() != filename || !digestPattern.match(digest).hasMatch()
-                || size <= 0 || size > maximumInstallerSize
-                || url != QUrl(QStringLiteral("https://github.com") + releasePath + tag + '/' + filename))
-                continue;
-            m_url = url;
-            m_digest = QByteArray::fromHex(digest.mid(7).toLatin1());
-            m_filename = filename;
-            m_size = size;
-            finish(tr("Version %1 is available. You have version %2.").arg(version, installed));
+        if (selection.status == NativeUpdaterSupport::SelectionStatus::UpdateAvailable) {
+            m_url = selection.url;
+            m_digest = selection.digest;
+            m_filename = selection.filename;
+            m_size = selection.size;
+            finish(tr("Version %1 is available. You have version %2.").arg(selection.version, installed));
             return;
         }
-        finish(tr("Version %1 has no Windows installer with a SHA-256 checksum.").arg(version));
+        finish(tr("Version %1 has no Windows installer with a SHA-256 checksum.").arg(selection.version));
     });
 }
 

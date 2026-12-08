@@ -4,6 +4,28 @@
 #include <QVariantList>
 #include <QVariantMap>
 #include <QVector3D>
+#include <atomic>
+#include <functional>
+
+struct MeshGeometrySnapshot
+{
+    bool loaded = false;
+    QString fileName;
+    QVector3D dimensions;
+    QVector3D center;
+    QVector<QVector3D> trianglePoints;
+};
+
+struct MeshOperationResult
+{
+    QVariantMap report;
+    QVector<QVector3D> trianglePoints;
+    QString sourceName;
+    QString format;
+    bool cancelled = false;
+};
+
+using MeshOperationProgress = std::function<void(int, const QString &)>;
 
 class MeshGeometry : public QQuick3DGeometry
 {
@@ -17,6 +39,12 @@ class MeshGeometry : public QQuick3DGeometry
     Q_PROPERTY(QString revisionId READ revisionId NOTIFY loadedChanged)
 
 public:
+    static constexpr qsizetype maximumSimplificationTriangles = 5000000;
+    static bool simplificationExceedsTriangleLimit(qsizetype triangleCount) noexcept
+    {
+        return triangleCount > maximumSimplificationTriangles;
+    }
+
     explicit MeshGeometry(QQuick3DObject *parent = nullptr);
     bool loaded() const { return m_loaded; }
     QString fileName() const { return m_fileName; }
@@ -25,6 +53,9 @@ public:
     QVariantList sampledFaceNormals() const { return m_sampledFaceNormals; }
     int triangleCount() const { return int(m_trianglePoints.size() / 3); }
     QString revisionId() const { return m_revisionId; }
+    MeshGeometrySnapshot snapshot() const;
+    bool installComputedGeometry(const QVector<QVector3D> &points, const QString &sourceName,
+                                 const QString &format);
 
     Q_INVOKABLE bool loadStl(const QUrl &url);
     Q_INVOKABLE bool loadObj(const QUrl &url);
@@ -38,6 +69,21 @@ public:
     Q_INVOKABLE int connectedComponentCount() const;
     Q_INVOKABLE QVariantMap splitConnectedComponents(const QVariantList &outputs) const;
     Q_INVOKABLE QVariantMap simplifyMesh(double targetReductionPercent, MeshGeometry *output) const;
+    static MeshOperationResult simplifySnapshot(const MeshGeometrySnapshot &source,
+                                                double targetReductionPercent,
+                                                const std::atomic_bool *cancelRequested = nullptr,
+                                                const MeshOperationProgress &progress = {});
+    static MeshOperationResult booleanSnapshots(const MeshGeometrySnapshot &first,
+                                                const MeshGeometrySnapshot &second,
+                                                const QString &operation,
+                                                const QVector3D &firstOffsetMm,
+                                                const QVector3D &firstRotationDeg,
+                                                const QVector3D &firstScale,
+                                                const QVector3D &secondOffsetMm,
+                                                const QVector3D &secondRotationDeg,
+                                                const QVector3D &secondScale,
+                                                const std::atomic_bool *cancelRequested = nullptr,
+                                                const MeshOperationProgress &progress = {});
     Q_INVOKABLE QVariantMap booleanMesh(const MeshGeometry *second, const QString &operation,
                                         MeshGeometry *output,
                                         const QVector3D &firstOffsetMm,

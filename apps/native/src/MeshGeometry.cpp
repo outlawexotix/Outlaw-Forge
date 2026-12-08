@@ -11,6 +11,7 @@
 #include <QTextStream>
 #include <QtEndian>
 #include <array>
+#include <atomic>
 #include <QHash>
 #include <QSet>
 #include <QQuaternion>
@@ -62,7 +63,9 @@ manifold::MeshGL64 manifoldMesh(const QVector<QVector3D> &points,
                                 const QVector3D &center,
                                 const QVector3D &offset,
                                 const QVector3D &rotationDeg,
-                                const QVector3D &scale)
+                                const QVector3D &scale,
+                                const std::atomic_bool *cancelRequested = nullptr,
+                                const MeshOperationProgress &progress = {})
 {
     manifold::MeshGL64 mesh;
     QQuaternion rotation = QQuaternion::fromEulerAngles(rotationDeg).normalized();
@@ -71,6 +74,13 @@ manifold::MeshGL64 manifoldMesh(const QVector<QVector3D> &points,
     mesh.triVerts.reserve(size_t(points.size()));
     mesh.vertProperties.reserve(size_t(points.size()));
     for (qsizetype triangle = 0; triangle + 2 < points.size(); triangle += 3) {
+        if (cancelRequested && triangle % 12288 == 0) {
+            if (cancelRequested->load(std::memory_order_relaxed))
+                return {};
+            if (progress && triangle % 307200 == 0)
+                progress(int(std::min<qsizetype>(100, triangle * 100 / points.size())),
+                         QStringLiteral("Preparing mesh for Boolean operation..."));
+        }
         for (int corner = 0; corner < 3; ++corner) {
             const QVector3D local = points[triangle + corner] - pivot;
             QVector3D world(local.x() * scale.x(), local.y() * scale.y(), local.z() * scale.z());
@@ -287,7 +297,8 @@ QVector<QVector<qsizetype>> connectedTriangleGroups(const QVector<QVector3D> &po
 
 QVector<QVector3D> clusteredCandidate(const QVector<QVector3D> &uniquePoints,
                                       const QVector<qsizetype> &pointIndices,
-                                      const QVector3D &minimum, double cellSize)
+                                      const QVector3D &minimum, double cellSize,
+                                      const std::atomic_bool *cancelRequested = nullptr)
 {
     struct Cell {
         QVector3D sum;
@@ -307,7 +318,11 @@ QVector<QVector3D> clusteredCandidate(const QVector<QVector3D> &uniquePoints,
     cellIndices.reserve(uniquePoints.size());
     QVector<Cell> cells;
     cells.reserve(uniquePoints.size());
+    qsizetype visitedPoints = 0;
     for (const QVector3D &point : uniquePoints) {
+        if (cancelRequested && visitedPoints++ % 4096 == 0
+            && cancelRequested->load(std::memory_order_relaxed))
+            return {};
         const GridCellKey key = keyFor(point);
         auto it = cellIndices.constFind(key);
         qsizetype cellIndex;
@@ -331,6 +346,9 @@ QVector<QVector3D> clusteredCandidate(const QVector<QVector3D> &uniquePoints,
     QVector<QVector3D> result;
     result.reserve(pointIndices.size());
     for (qsizetype i = 0; i + 2 < pointIndices.size(); i += 3) {
+        if (cancelRequested && i % 12288 == 0
+            && cancelRequested->load(std::memory_order_relaxed))
+            return {};
         const QVector3D a = representatives[representativeIndexByPoint[pointIndices[i]]];
         const QVector3D b = representatives[representativeIndexByPoint[pointIndices[i + 1]]];
         const QVector3D c = representatives[representativeIndexByPoint[pointIndices[i + 2]]];
@@ -862,6 +880,18 @@ bool MeshGeometry::copyMeshFrom(const MeshGeometry *source)
     return setTrianglePoints(source->m_trianglePoints, source->m_fileName, QStringLiteral("project mesh"));
 }
 
+MeshGeometrySnapshot MeshGeometry::snapshot() const
+{
+    return {m_loaded, m_fileName, m_dimensions, m_center, m_trianglePoints};
+}
+
+bool MeshGeometry::installComputedGeometry(const QVector<QVector3D> &points,
+                                           const QString &sourceName,
+                                           const QString &format)
+{
+    return setTrianglePoints(points, sourceName, format);
+}
+
 QVariantMap MeshGeometry::exportLocalStl(const QUrl &url) const
 {
     return writeBinaryStl(url, m_trianglePoints, m_revisionId,
@@ -1033,19 +1063,40 @@ QVariantMap MeshGeometry::splitConnectedComponents(const QVariantList &outputs) 
 
 QVariantMap MeshGeometry::simplifyMesh(double targetReductionPercent, MeshGeometry *output) const
 {
-    if (!m_loaded || m_trianglePoints.isEmpty())
-        return {{QStringLiteral("error"), QStringLiteral("Load a mesh before simplifying it.")}};
     if (!output || output == this)
         return {{QStringLiteral("error"), QStringLiteral("Simplification needs a separate output geometry.")}};
-    if (!std::isfinite(targetReductionPercent) || targetReductionPercent < 1.0 || targetReductionPercent > 95.0)
-        return {{QStringLiteral("error"), QStringLiteral("Target reduction must be between 1 and 95 percent.")}};
-    constexpr qsizetype maximumSimplificationTriangles = 5000000;
-    if (triangleCount() > maximumSimplificationTriangles)
-        return {{QStringLiteral("error"), QStringLiteral("Local simplification supports meshes up to 5,000,000 triangles to stay within the native memory budget.")}};
+    MeshOperationResult computed = simplifySnapshot(snapshot(), targetReductionPercent);
+    if (!computed.report.isEmpty() && computed.report.contains(QStringLiteral("error")))
+        return computed.report;
+    if (computed.cancelled)
+        return {{QStringLiteral("error"), QStringLiteral("Simplification was cancelled.")}};
+    if (!output->setTrianglePoints(computed.trianglePoints, computed.sourceName, computed.format))
+        return {{QStringLiteral("error"), QStringLiteral("Could not create the simplified mesh geometry.")}};
+    computed.report.insert(QStringLiteral("revisionId"), output->revisionId());
+    return computed.report;
+}
 
-    QVector3D minimum = m_trianglePoints.front();
+MeshOperationResult MeshGeometry::simplifySnapshot(const MeshGeometrySnapshot &source,
+                                                   double targetReductionPercent,
+                                                   const std::atomic_bool *cancelRequested,
+                                                   const MeshOperationProgress &progress)
+{
+    const auto cancelled = [cancelRequested] {
+        return cancelRequested && cancelRequested->load(std::memory_order_relaxed);
+    };
+    if (!source.loaded || source.trianglePoints.isEmpty())
+        return {{{{QStringLiteral("error"), QStringLiteral("Load a mesh before simplifying it.")}}}};
+    if (!std::isfinite(targetReductionPercent) || targetReductionPercent < 1.0 || targetReductionPercent > 95.0)
+        return {{{{QStringLiteral("error"), QStringLiteral("Target reduction must be between 1 and 95 percent.")}}}};
+    const qsizetype sourceTriangles = source.trianglePoints.size() / 3;
+    if (simplificationExceedsTriangleLimit(sourceTriangles))
+        return {{{{QStringLiteral("error"), QStringLiteral("Local simplification supports meshes up to 5,000,000 triangles to stay within the native memory budget.")}}}};
+    if (cancelled())
+        return {.cancelled = true};
+
+    QVector3D minimum = source.trianglePoints.front();
     QVector3D maximum = minimum;
-    for (const QVector3D &point : m_trianglePoints) {
+    for (const QVector3D &point : source.trianglePoints) {
         minimum.setX(std::min(minimum.x(), point.x()));
         minimum.setY(std::min(minimum.y(), point.y()));
         minimum.setZ(std::min(minimum.z(), point.z()));
@@ -1054,19 +1105,26 @@ QVariantMap MeshGeometry::simplifyMesh(double targetReductionPercent, MeshGeomet
         maximum.setZ(std::max(maximum.z(), point.z()));
     }
 
-    const qsizetype sourceTriangles = triangleCount();
     const qsizetype targetTriangles = std::max<qsizetype>(1, qRound64(sourceTriangles * (1.0 - targetReductionPercent / 100.0)));
-    QVector<QVector3D> best = m_trianglePoints;
+    QVector<QVector3D> best = source.trianglePoints;
     qsizetype bestDistance = std::abs(sourceTriangles - targetTriangles);
     const QVector3D dimensions = maximum - minimum;
     const double extent = std::max({double(dimensions.x()), double(dimensions.y()), double(dimensions.z()), 1.0e-5});
     QVector<QVector3D> uniquePoints;
-    uniquePoints.reserve(m_trianglePoints.size() / 3);
+    uniquePoints.reserve(source.trianglePoints.size() / 3);
     QVector<qsizetype> pointIndices;
-    pointIndices.reserve(m_trianglePoints.size());
+    pointIndices.reserve(source.trianglePoints.size());
     QHash<ExactPositionKey, qsizetype> uniqueIndexByPosition;
-    uniqueIndexByPosition.reserve(m_trianglePoints.size() / 6);
-    for (const QVector3D &point : m_trianglePoints) {
+    uniqueIndexByPosition.reserve(source.trianglePoints.size() / 6);
+    qsizetype visitedPoints = 0;
+    for (const QVector3D &point : source.trianglePoints) {
+        if ((visitedPoints++ % 12288) == 0) {
+            if (cancelled())
+                return {.cancelled = true};
+            if (progress && visitedPoints % 307200 == 0)
+                progress(int(std::min<qsizetype>(25, visitedPoints * 25 / source.trianglePoints.size())),
+                         QStringLiteral("Indexing mesh vertices..."));
+        }
         const ExactPositionKey key{std::bit_cast<quint32>(point.x()),
                                    std::bit_cast<quint32>(point.y()),
                                    std::bit_cast<quint32>(point.z())};
@@ -1091,8 +1149,14 @@ QVariantMap MeshGeometry::simplifyMesh(double targetReductionPercent, MeshGeomet
     const int searchIterations = int(std::max<qsizetype>(1, std::min<qsizetype>(14,
         maximumCandidateTriangleVisits / sourceTriangles)));
     for (int iteration = 0; iteration < searchIterations; ++iteration) {
+        if (cancelled())
+            return {.cancelled = true};
+        if (progress)
+            progress(25 + (iteration * 70 / searchIterations), QStringLiteral("Simplifying mesh..."));
         const double cellSize = (low + high) * 0.5;
-        QVector<QVector3D> candidate = clusteredCandidate(uniquePoints, pointIndices, minimum, cellSize);
+        QVector<QVector3D> candidate = clusteredCandidate(uniquePoints, pointIndices, minimum, cellSize, cancelRequested);
+        if (cancelled())
+            return {.cancelled = true};
         const qsizetype candidateTriangles = candidate.size() / 3;
         const qsizetype distance = std::abs(candidateTriangles - targetTriangles);
         if (!candidate.isEmpty() && (distance < bestDistance
@@ -1106,8 +1170,8 @@ QVariantMap MeshGeometry::simplifyMesh(double targetReductionPercent, MeshGeomet
             high = cellSize;
     }
 
-    if (!output->setTrianglePoints(best, m_fileName, QStringLiteral("simplified mesh")))
-        return {{QStringLiteral("error"), QStringLiteral("Could not create the simplified mesh geometry.")}};
+    if (cancelled())
+        return {.cancelled = true};
     const qsizetype resultTriangles = best.size() / 3;
     const double actualReduction = sourceTriangles == 0 ? 0.0
         : (double(sourceTriangles - resultTriangles) * 100.0 / double(sourceTriangles));
@@ -1119,8 +1183,9 @@ QVariantMap MeshGeometry::simplifyMesh(double targetReductionPercent, MeshGeomet
     result.insert(QStringLiteral("requestedReductionPercent"), targetReductionPercent);
     result.insert(QStringLiteral("actualReductionPercent"), actualReduction);
     result.insert(QStringLiteral("searchIterations"), searchIterations);
-    result.insert(QStringLiteral("revisionId"), output->revisionId());
-    return result;
+    if (progress)
+        progress(100, QStringLiteral("Simplification complete."));
+    return {result, std::move(best), source.fileName, QStringLiteral("simplified mesh"), false};
 }
 
 QVariantMap MeshGeometry::booleanMesh(const MeshGeometry *second, const QString &operation,
@@ -1132,16 +1197,43 @@ QVariantMap MeshGeometry::booleanMesh(const MeshGeometry *second, const QString 
                                       const QVector3D &secondRotationDeg,
                                       const QVector3D &secondScale) const
 {
-    if (!m_loaded || m_trianglePoints.isEmpty())
-        return {{QStringLiteral("error"), QStringLiteral("Choose the first mesh before running a Boolean operation.")}};
-    if (!second || !second->m_loaded || second->m_trianglePoints.isEmpty())
-        return {{QStringLiteral("error"), QStringLiteral("Choose a second loaded mesh before running a Boolean operation.")}};
     if (!output || output == this || output == second)
         return {{QStringLiteral("error"), QStringLiteral("Could not create a separate result mesh.")}};
+    MeshOperationResult computed = booleanSnapshots(snapshot(), second ? second->snapshot() : MeshGeometrySnapshot{},
+        operation, firstOffsetMm, firstRotationDeg, firstScale, secondOffsetMm, secondRotationDeg, secondScale);
+    if (!computed.report.isEmpty() && computed.report.contains(QStringLiteral("error")))
+        return computed.report;
+    if (computed.cancelled)
+        return {{QStringLiteral("error"), QStringLiteral("Boolean operation was cancelled.")}};
+    if (!output->setTrianglePoints(computed.trianglePoints, computed.sourceName, computed.format))
+        return {{QStringLiteral("error"), QStringLiteral("Could not create the Boolean result mesh.")}};
+    computed.report.insert(QStringLiteral("revisionId"), output->revisionId());
+    return computed.report;
+}
+
+MeshOperationResult MeshGeometry::booleanSnapshots(const MeshGeometrySnapshot &first,
+                                                   const MeshGeometrySnapshot &second,
+                                                   const QString &operation,
+                                                   const QVector3D &firstOffsetMm,
+                                                   const QVector3D &firstRotationDeg,
+                                                   const QVector3D &firstScale,
+                                                   const QVector3D &secondOffsetMm,
+                                                   const QVector3D &secondRotationDeg,
+                                                   const QVector3D &secondScale,
+                                                   const std::atomic_bool *cancelRequested,
+                                                   const MeshOperationProgress &progress)
+{
+    const auto cancelled = [cancelRequested] {
+        return cancelRequested && cancelRequested->load(std::memory_order_relaxed);
+    };
+    if (!first.loaded || first.trianglePoints.isEmpty())
+        return {QVariantMap{{QStringLiteral("error"), QStringLiteral("Choose the first mesh before running a Boolean operation.")}}};
+    if (!second.loaded || second.trianglePoints.isEmpty())
+        return {QVariantMap{{QStringLiteral("error"), QStringLiteral("Choose a second loaded mesh before running a Boolean operation.")}}};
     constexpr qsizetype maximumBooleanTrianglesPerInput = 5000000;
-    if (m_trianglePoints.size() / 3 > maximumBooleanTrianglesPerInput
-        || second->m_trianglePoints.size() / 3 > maximumBooleanTrianglesPerInput)
-        return {{QStringLiteral("error"), QStringLiteral("Boolean operations support up to 5,000,000 triangles per input mesh.")}};
+    if (first.trianglePoints.size() / 3 > maximumBooleanTrianglesPerInput
+        || second.trianglePoints.size() / 3 > maximumBooleanTrianglesPerInput)
+        return {QVariantMap{{QStringLiteral("error"), QStringLiteral("Boolean operations support up to 5,000,000 triangles per input mesh.")}}};
 
     manifold::OpType operationType;
     if (operation.compare(QStringLiteral("union"), Qt::CaseInsensitive) == 0)
@@ -1151,45 +1243,66 @@ QVariantMap MeshGeometry::booleanMesh(const MeshGeometry *second, const QString 
     else if (operation.compare(QStringLiteral("intersection"), Qt::CaseInsensitive) == 0)
         operationType = manifold::OpType::Intersect;
     else
-        return {{QStringLiteral("error"), QStringLiteral("Choose Union, Difference, or Intersection.")}};
+        return {QVariantMap{{QStringLiteral("error"), QStringLiteral("Choose Union, Difference, or Intersection.")}}};
 
     if (!finite(firstOffsetMm) || !finite(firstRotationDeg) || !finite(firstScale)
         || !finite(secondOffsetMm) || !finite(secondRotationDeg) || !finite(secondScale)
         || qFuzzyIsNull(firstScale.x()) || qFuzzyIsNull(firstScale.y()) || qFuzzyIsNull(firstScale.z())
         || qFuzzyIsNull(secondScale.x()) || qFuzzyIsNull(secondScale.y()) || qFuzzyIsNull(secondScale.z()))
-        return {{QStringLiteral("error"), QStringLiteral("Both objects need finite transforms and non-zero scale on every axis.")}};
+        return {QVariantMap{{QStringLiteral("error"), QStringLiteral("Both objects need finite transforms and non-zero scale on every axis.")}}};
 
     try {
-        const QVector3D firstPivot(m_center.x(), m_center.y(), m_center.z() - m_dimensions.z() * 0.5f);
-        const QVector3D secondPivot(second->m_center.x(), second->m_center.y(),
-                                    second->m_center.z() - second->m_dimensions.z() * 0.5f);
-        const manifold::Manifold firstSolid(manifoldMesh(m_trianglePoints, firstPivot,
-                                                         firstOffsetMm, firstRotationDeg, firstScale));
+        if (cancelled())
+            return {.cancelled = true};
+        const QVector3D firstPivot(first.center.x(), first.center.y(), first.center.z() - first.dimensions.z() * 0.5f);
+        const QVector3D secondPivot(second.center.x(), second.center.y(), second.center.z() - second.dimensions.z() * 0.5f);
+        const MeshOperationProgress firstProgress = [&progress](int value, const QString &stage) {
+            if (progress) progress(value * 18 / 100, stage);
+        };
+        const manifold::MeshGL64 firstInput = manifoldMesh(first.trianglePoints, firstPivot,
+            firstOffsetMm, firstRotationDeg, firstScale, cancelRequested, firstProgress);
+        if (cancelled())
+            return {.cancelled = true};
+        const manifold::Manifold firstSolid(firstInput);
         if (firstSolid.Status() != manifold::Manifold::Error::NoError)
-            return {{QStringLiteral("error"), QStringLiteral("The selected mesh cannot form a closed solid: %1").arg(manifoldErrorDescription(firstSolid.Status()))}};
+            return {QVariantMap{{QStringLiteral("error"), QStringLiteral("The selected mesh cannot form a closed solid: %1").arg(manifoldErrorDescription(firstSolid.Status()))}}};
 
-        const manifold::Manifold secondSolid(manifoldMesh(second->m_trianglePoints, secondPivot,
-                                                          secondOffsetMm, secondRotationDeg, secondScale));
+        const MeshOperationProgress secondProgress = [&progress](int value, const QString &stage) {
+            if (progress) progress(18 + value * 18 / 100, stage);
+        };
+        const manifold::MeshGL64 secondInput = manifoldMesh(second.trianglePoints, secondPivot,
+            secondOffsetMm, secondRotationDeg, secondScale, cancelRequested, secondProgress);
+        if (cancelled())
+            return {.cancelled = true};
+        const manifold::Manifold secondSolid(secondInput);
         if (secondSolid.Status() != manifold::Manifold::Error::NoError)
-            return {{QStringLiteral("error"), QStringLiteral("The second mesh cannot form a closed solid: %1").arg(manifoldErrorDescription(secondSolid.Status()))}};
+            return {QVariantMap{{QStringLiteral("error"), QStringLiteral("The second mesh cannot form a closed solid: %1").arg(manifoldErrorDescription(secondSolid.Status()))}}};
 
+        if (cancelled())
+            return {.cancelled = true};
+        if (progress)
+            progress(40, QStringLiteral("Running solid Boolean operation..."));
         const manifold::Manifold result = firstSolid.Boolean(secondSolid, operationType);
+        if (cancelled())
+            return {.cancelled = true};
         const manifold::Manifold::Error resultStatus = result.Status();
         if (resultStatus != manifold::Manifold::Error::NoError)
-            return {{QStringLiteral("error"), QStringLiteral("Boolean operation failed: %1").arg(manifoldErrorDescription(resultStatus))}};
+            return {QVariantMap{{QStringLiteral("error"), QStringLiteral("Boolean operation failed: %1").arg(manifoldErrorDescription(resultStatus))}}};
 
         const manifold::MeshGL64 resultMesh = result.GetMeshGL64();
         QVector<QVector3D> resultPoints = trianglePoints(resultMesh);
         if (resultPoints.isEmpty())
-            return {{QStringLiteral("error"), QStringLiteral("The operation produced an empty result. The scene was left unchanged.")}};
-        if (!output->setTrianglePoints(resultPoints, m_fileName,
-                                       QStringLiteral("%1 result mesh").arg(operation.toLower())))
-            return {{QStringLiteral("error"), QStringLiteral("Could not create the Boolean result mesh.")}};
-        return {{QStringLiteral("triangles"), resultPoints.size() / 3},
-                {QStringLiteral("operation"), operation.toLower()},
-                {QStringLiteral("units"), QStringLiteral("mm")}};
+            return {QVariantMap{{QStringLiteral("error"), QStringLiteral("The operation produced an empty result. The scene was left unchanged.")}}};
+        if (progress)
+            progress(100, QStringLiteral("Boolean operation complete."));
+        QVariantMap report{{QStringLiteral("triangles"), resultPoints.size() / 3},
+                           {QStringLiteral("operation"), operation.toLower()},
+                           {QStringLiteral("units"), QStringLiteral("mm")}};
+        return {report,
+                std::move(resultPoints), first.fileName,
+                QStringLiteral("%1 result mesh").arg(operation.toLower()), false};
     } catch (const std::exception &exception) {
-        return {{QStringLiteral("error"), QStringLiteral("Boolean operation failed: %1").arg(QString::fromUtf8(exception.what()))}};
+        return {QVariantMap{{QStringLiteral("error"), QStringLiteral("Boolean operation failed: %1").arg(QString::fromUtf8(exception.what()))}}};
     }
 }
 

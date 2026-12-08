@@ -12,6 +12,7 @@ Geometry tools:
 - **Cut and Separate** clips the selected mesh locally against the movable plane. When enabled, both sections become separate scene instances. Cut faces are capped when the contour is closed and can be triangulated; the status reports any remaining open boundaries.
 - **Split components** creates one selectable derived scene mesh for each edge-connected triangle component. Components are ordered by triangle count, with source order breaking ties; their placement is preserved under the selected instance transform.
 - **Simplify mesh** creates a derived mesh using deterministic vertex clustering and a bounded search budget. It accepts meshes up to 5,000,000 triangles. The requested reduction is a target; the achieved triangle count and reduction are reported because clustering cannot guarantee an exact target or preserve every feature.
+- **Background processing** runs Boolean operations and simplification away from the UI thread. Progress is shown while inputs are prepared and meshes are simplified. Cancel discards the result and keeps the scene unchanged; the solid kernel may finish its current Boolean calculation before cancellation takes effect.
 - **Boolean operation** is available from Edit when two scene objects exist. Union, Difference, and Intersection use their current positions, rotations, and scales in millimetres. The result replaces the selected object as a new derived geometry and consumes the other input object or selected input objects after success. Unselected scene objects remain untouched. Both inputs must form closed manifold solids, and each input supports up to 5,000,000 triangles. Unsupported or empty results leave the scene unchanged.
 - **Export STL** saves the selected mesh revision as a binary STL in millimetres. The current instance translation, rotation, and scale are baked into the exported triangles; negative-scale transforms preserve face winding. The imported source file remains unchanged.
 - **Save Project / Open Project** store `project.json` and immutable, content-addressed binary STL snapshots under `meshes/`. The version-1 manifest preserves instance order, geometry references, source-path provenance, visibility, transforms, and selection. A project opens without the original source file. Save As creates a `<name>.oforge` folder; Save updates its manifest. Empty local sessions stay clean. When changes exist, the confirmation names the pending action, explains what will be replaced, and offers save, continue without saving, or cancel. Camera and display state and operation history are not persisted.
@@ -52,3 +53,18 @@ On Windows, when `windeployqt` is available, the build copies the Qt runtime and
 STL binary and ASCII files are supported. OBJ vertex positions and faces are supported, including positive and relative negative indices. The 3MF reader imports the first build item when it references a direct mesh object, applies its affine transform, and converts recognized units to millimetres. Component graphs, extra build items, materials, textures, vertex colors, and slicer project metadata are not imported. The reader uses Qt's private `QZipReader` API and must be rebuilt against the selected Qt installation. Native project folders use schema version 1; unsupported versions and invalid or missing mesh assets are rejected before the live scene is replaced.
 
 The native target is separate from the Tauri workbench. The Tauri app retains its existing API-backed architecture; this local-only statement applies to `apps/native/`.
+
+## Native verification
+
+From a configured native build directory, run `ctest --output-on-failure` for geometry, project storage, slice mapping, and offline updater checks. The Boolean scene commit regression uses Node's test runner:
+
+```powershell
+node --test apps/native/tests/BooleanScenePlan.test.cjs
+```
+
+The Windows distribution verifier can check the highest published native release and installer checksum, or run an install, in-place reinstall, and uninstall smoke test against a built installer:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File apps/native/tests/verify-native-distribution.ps1 -Mode Release
+powershell -ExecutionPolicy Bypass -File apps/native/tests/verify-native-distribution.ps1 -Mode Installer -InstallerPath <path-to-installer.exe>
+```

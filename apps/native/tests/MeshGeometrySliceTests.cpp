@@ -8,6 +8,7 @@
 #include <QtTest>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <limits>
 
 namespace {
@@ -327,23 +328,28 @@ private slots:
         QVERIFY(result.value(QStringLiteral("actualReductionPercent")).toDouble() < 95.0);
     }
 
-    void rejectsOverLimitSimplificationWithoutChangingOutput()
+    void rejectsSimplificationTriangleCountsAboveNativeLimit()
+    {
+        QVERIFY(!MeshGeometry::simplificationExceedsTriangleLimit(5'000'000));
+        QVERIFY(MeshGeometry::simplificationExceedsTriangleLimit(5'000'001));
+    }
+
+    void cancelledSimplificationLeavesSourceSnapshotUntouched()
     {
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
-        const QString path = directory.filePath(QStringLiteral("output.stl"));
-        QVERIFY(writeAsciiStl(path, openSquareSheet()));
-
+        const QString path = directory.filePath(QStringLiteral("cancelled-source.stl"));
+        QVERIFY(writeAsciiStl(path, subdividedGrid(8)));
         MeshGeometry source;
-        source.m_loaded = true;
-        source.m_trianglePoints.resize(3'000'003); // 1,000,001 triangles; rejected before geometry access.
-        MeshGeometry output;
-        QVERIFY(output.loadStl(QUrl::fromLocalFile(path)));
-        const QString outputRevision = output.revisionId();
-        const QVariantMap result = source.simplifyMesh(50.0, &output);
-        QVERIFY(result.contains(QStringLiteral("error")));
-        QCOMPARE(output.revisionId(), outputRevision);
-        QCOMPARE(output.triangleCount(), 2);
+        QVERIFY(source.loadStl(QUrl::fromLocalFile(path)));
+        const auto snapshot = source.snapshot();
+        const QString revision = source.revisionId();
+        std::atomic_bool cancelRequested{true};
+        const auto result = MeshGeometry::simplifySnapshot(snapshot, 50.0, &cancelRequested);
+        QVERIFY(result.cancelled);
+        QVERIFY(result.trianglePoints.isEmpty());
+        QCOMPARE(source.revisionId(), revision);
+        QCOMPARE(source.triangleCount(), 128);
     }
 
     void slicesHollowMeshAndKeepsBothSectionsClosed()

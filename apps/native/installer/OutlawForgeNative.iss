@@ -27,7 +27,7 @@ CloseApplications=yes
 RestartApplications=no
 
 [Files]
-Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#Payload}\*"; DestDir: "{app}"; Excludes: "native-*-tests.exe"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\THIRD_PARTY_LICENSE-Manifold.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]

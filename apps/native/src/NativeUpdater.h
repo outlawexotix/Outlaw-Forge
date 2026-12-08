@@ -2,7 +2,32 @@
 
 #include <QNetworkAccessManager>
 #include <QObject>
+#include <QJsonArray>
 #include <QUrl>
+
+namespace NativeUpdaterSupport {
+
+enum class SelectionStatus {
+    NoNativeRelease,
+    UpToDate,
+    UpdateAvailable,
+    InvalidInstaller
+};
+
+struct Selection {
+    SelectionStatus status = SelectionStatus::NoNativeRelease;
+    QString version;
+    QString filename;
+    QUrl url;
+    QByteArray digest;
+    qint64 size = 0;
+};
+
+constexpr qint64 maximumInstallerSize = 256 * 1024 * 1024;
+
+Selection selectUpdate(const QJsonArray &releases, const QString &installedVersion);
+
+} // namespace NativeUpdaterSupport
 
 class NativeUpdater : public QObject
 {

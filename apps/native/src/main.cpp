@@ -7,6 +7,7 @@
 #include "MeshGeometry.h"
 #include "NativeProjectStore.h"
 #include "NativeUpdater.h"
+#include "NativeMeshOperations.h"
 #include <cstdlib>
 
 int main(int argc, char *argv[])
@@ -21,8 +22,10 @@ int main(int argc, char *argv[])
     qmlRegisterType<NativeProjectStore>("OutlawForge.NativeTypes", 1, 0, "NativeProjectStore");
 
     NativeUpdater updater;
+    NativeMeshOperations meshOperations;
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("nativeUpdater", &updater);
+    engine.rootContext()->setContextProperty("meshOperations", &meshOperations);
     engine.loadFromModule("OutlawForge.Native", "Main");
     if (engine.rootObjects().isEmpty())
         return EXIT_FAILURE;
