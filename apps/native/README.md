@@ -56,15 +56,16 @@ The native target is separate from the Tauri workbench. The Tauri app retains it
 
 ## Native verification
 
-From a configured native build directory, run `ctest --output-on-failure` for geometry, project storage, slice mapping, and offline updater checks. The Boolean scene commit regression uses Node's test runner:
+From a configured native build directory, run `ctest --output-on-failure` for geometry, project storage, slice mapping, and offline updater checks. The project tests load the workbench offscreen and exercise multi-model edits, saving, reopening, and Boolean union. They check scene data without testing rendered pixels. The Boolean scene commit regression uses Node's test runner:
 
 ```powershell
 node --test apps/native/tests/BooleanScenePlan.test.cjs
 ```
 
-The Windows distribution verifier can check the highest published native release and installer checksum, or run an install, in-place reinstall, and uninstall smoke test against a built installer:
+The Windows distribution verifier checks version selection offline or verifies the published installer checksum online. Use a clean Windows profile for the install, reinstall, and uninstall check. It uses the real Windows app registration and refuses to run when it detects an existing installation or shortcut.
 
 ```powershell
+powershell -ExecutionPolicy Bypass -File apps/native/tests/verify-native-distribution.ps1 -Mode Offline
 powershell -ExecutionPolicy Bypass -File apps/native/tests/verify-native-distribution.ps1 -Mode Release
 powershell -ExecutionPolicy Bypass -File apps/native/tests/verify-native-distribution.ps1 -Mode Installer -InstallerPath <path-to-installer.exe>
 ```

@@ -129,6 +129,8 @@ if(BUILD_TESTING)
 
     qt_add_executable(native-project-store-tests
         tests/NativeProjectStoreTests.cpp
+        src/NativeMeshOperations.cpp
+        src/NativeUpdater.cpp
         src/NativeProjectStore.h
         src/NativeProjectStore.cpp
         src/MeshGeometry.h
@@ -138,6 +140,9 @@ if(BUILD_TESTING)
     set_property(TARGET native-project-store-tests PROPERTY AUTOMOC_COMPILER_PREDEFINES OFF)
     target_include_directories(native-project-store-tests PRIVATE src src/third_party)
     target_link_libraries(native-project-store-tests PRIVATE
+        Qt6::Concurrent
+        Qt6::Network
+        Qt6::QuickControls2
         Qt6::Quick
         Qt6::Quick3D
         Qt6::CorePrivate
@@ -146,6 +151,8 @@ if(BUILD_TESTING)
     )
     add_test(NAME native-project-store-tests
         COMMAND ${CMAKE_COMMAND} -E env
+            "QT_QPA_PLATFORM=offscreen" "QT_QUICK_BACKEND=software"
+            "QT_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Test>/../plugins"
             "PATH=$<TARGET_FILE_DIR:Qt6::Test>;$ENV{PATH}"
             $<TARGET_FILE:native-project-store-tests>
     )
