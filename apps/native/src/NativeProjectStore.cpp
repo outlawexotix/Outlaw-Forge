@@ -323,6 +323,7 @@ QVariantMap NativeProjectStore::saveProject(const QUrl &folderUrl, const QVarian
 
     return {{QStringLiteral("ok"), true},
             {QStringLiteral("folderUrl"), folderUrl},
+            {QStringLiteral("folderPath"), folderPath},
             {QStringLiteral("manifestPath"), manifestPath},
             {QStringLiteral("geometryCount"), geometryArray.size()}};
 }
@@ -482,5 +483,6 @@ QVariantMap NativeProjectStore::loadProject(const QUrl &folderUrl) const
 
     return {{QStringLiteral("ok"), true},
             {QStringLiteral("document"), document.toVariantMap()},
+            {QStringLiteral("folderPath"), folderPath},
             {QStringLiteral("geometries"), geometries}};
 }

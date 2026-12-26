@@ -36,7 +36,6 @@ ApplicationWindow {
     property bool projectDirty: false
     property int nextGeometryId: 1
     property int nextSceneInstanceId: 1
-    property string pendingImportUrl: ""
     property bool restoringInstanceState: false
     property bool restoringProjectGeometry: false
     property var pendingSimplification: null
@@ -387,7 +386,6 @@ ApplicationWindow {
     }
 
     function projectSceneDocument() {
-        syncActiveInstance()
         const rows = []
         for (let index = 0; index < sceneInstances.count; ++index) {
             const row = sceneInstances.get(index)
@@ -430,7 +428,6 @@ ApplicationWindow {
     }
 
     function saveNativeProject(folderUrl) {
-        syncActiveInstance()
         const result = projectStore.saveProject(folderUrl, projectSceneDocument(), projectGeometryRecords())
         if (!result.ok) {
             statusLabel.text = result.error || "Could not save the native project."
@@ -443,10 +440,10 @@ ApplicationWindow {
         projectDirty = false
         projectSaveError = ""
         unsavedProjectDialog.close()
-        statusLabel.text = `Saved native project to ${folderUrl.toLocalFile()}`
+        statusLabel.text = `Saved native project to ${result.folderPath}`
         if (pendingProjectAction)
             continuePendingProjectAction()
-        return { ok: true, folder: folderUrl.toLocalFile() }
+        return { ok: true, folder: result.folderPath }
     }
 
     function saveCurrentNativeProject() {
@@ -482,7 +479,7 @@ ApplicationWindow {
 
         const geometriesByKey = ({})
         const staged = { ok: false, error: "", document: loaded.document, geometriesByKey: geometriesByKey,
-                         folderUrl: folderUrl }
+                         folderUrl: folderUrl, folderPath: loaded.folderPath }
         try {
             for (const record of loaded.geometries) {
                 const key = String(record.geometryKey || "")
@@ -553,21 +550,20 @@ ApplicationWindow {
 
         let maxGeometryId = 0
         for (const key of Object.keys(replacementDerived)) {
-            const match = key.match(/^derived-(\\d+)$/)
+            const match = key.match(/^derived-(\d+)$/)
             if (match)
                 maxGeometryId = Math.max(maxGeometryId, Number(match[1]))
         }
         nextGeometryId = maxGeometryId + 1
         let maxInstanceId = 0
         for (const row of document.instances) {
-            const match = String(row.instanceId).match(/native-instance-(\\d+)$/)
+            const match = String(row.instanceId).match(/^native-instance-(\d+)$/)
             if (match)
                 maxInstanceId = Math.max(maxInstanceId, Number(match[1]))
         }
         nextSceneInstanceId = maxInstanceId + 1
 
-        selectedInstanceIndex = -1
-        modelSelected = false
+        clearInstanceSelection()
         modelVisible = true
         modelOffset = Qt.vector3d(0, 0, 0)
         modelRotation = Qt.vector3d(0, 0, 0)
@@ -592,7 +588,7 @@ ApplicationWindow {
         projectDirectory = stagedProject.folderUrl.toString()
         projectDirty = false
         meshAnalysis = selectedInstanceIndex >= 0 ? selectedGeometry().analyzeMesh() : ({})
-        statusLabel.text = `Opened native project from ${stagedProject.folderUrl.toLocalFile()}`
+        statusLabel.text = `Opened native project from ${stagedProject.folderPath}`
         if (selectedInstanceIndex >= 0)
             Qt.callLater(frameImportedModel)
         return true
@@ -1096,10 +1092,16 @@ ApplicationWindow {
         }
     }
 
-    onModelOffsetChanged: { syncActiveInstance(); if (!restoringInstanceState) markProjectDirty() }
-    onModelRotationChanged: { syncActiveInstance(); if (!restoringInstanceState) markProjectDirty() }
-    onModelScaleChanged: { syncActiveInstance(); if (!restoringInstanceState) markProjectDirty() }
-    onModelVisibleChanged: { syncActiveInstance(); if (!restoringInstanceState) markProjectDirty() }
+    onModelOffsetChanged: syncActiveInstance()
+    onModelRotationChanged: syncActiveInstance()
+    onModelScaleChanged: syncActiveInstance()
+    onModelVisibleChanged: {
+        if (!restoringInstanceState && selectedInstanceIndex >= 0) {
+            for (const index of selectedInstanceIndices())
+                sceneInstances.setProperty(index, "instanceVisible", modelVisible)
+            markProjectDirty()
+        }
+    }
     onScenePanelVisibleChanged: {
         const shift = -scenePanel.width * 0.125 * (scenePanelVisible ? 1 : -1)
         cameraRig.position = Qt.vector3d(cameraRig.position.x + shift, cameraRig.position.y, cameraRig.position.z)
@@ -1937,25 +1939,6 @@ ApplicationWindow {
                     MeshGeometry {
                         id: importedGeometry
                         onLoadFailed: function(message) { statusLabel.text = message }
-                        onLoadedChanged: {
-                            if (loaded && !window.restoringProjectGeometry) {
-                                statusLabel.text = `Loaded ${fileName}`
-                                sceneInstances.clear()
-                                for (const key of Object.keys(window.derivedGeometries))
-                                    window.destroyDerivedGeometry(key)
-                                sceneInstances.append({
-                                    instanceId: window.newSceneInstanceId(), name: fileName, piece: "main", geometryKey: "source",
-                                    sourceUrl: window.pendingImportUrl,
-                                    offsetX: 0, offsetY: 0, offsetZ: 0,
-                                    rotationX: 0, rotationY: 0, rotationZ: 0,
-                                    scaleX: 1, scaleY: 1, scaleZ: 1,
-                                    instanceVisible: true
-                                })
-                                window.setInstanceSelected(0)
-                                window.markProjectDirty()
-                                Qt.callLater(frameImportedModel)
-                            }
-                        }
                     }
 
                 }
@@ -3889,14 +3872,26 @@ ApplicationWindow {
         const replaceScene = discardChanges
         const useSourceSlot = replaceScene || (sceneInstances.count === 0 && !importedGeometry.loaded)
         if (useSourceSlot) {
-            const previousProjectDirectory = projectDirectory
+            if (!loadSliceGeometry(importedGeometry, url))
+                return
+            // Repair and auto-orient also emit loadedChanged. Only an explicit
+            // successful source import should replace the scene.
             if (replaceScene)
                 projectDirectory = ""
-            pendingImportUrl = url.toString()
-            if (!loadSliceGeometry(importedGeometry, url)) {
-                projectDirectory = previousProjectDirectory
-                return
-            }
+            clearInstanceSelection()
+            sceneInstances.clear()
+            for (const key of Object.keys(derivedGeometries))
+                destroyDerivedGeometry(key)
+            sceneInstances.append({
+                instanceId: newSceneInstanceId(), name: importedGeometry.fileName,
+                piece: "main", geometryKey: "source", sourceUrl: url.toString(),
+                offsetX: 0, offsetY: 0, offsetZ: 0,
+                rotationX: 0, rotationY: 0, rotationZ: 0,
+                scaleX: 1, scaleY: 1, scaleZ: 1, instanceVisible: true
+            })
+            setInstanceSelected(0)
+            markProjectDirty()
+            Qt.callLater(frameImportedModel)
             statusLabel.text = `Imported ${importedGeometry.fileName}. The source file remains unchanged.`
             return
         }
@@ -4076,10 +4071,8 @@ ApplicationWindow {
             sceneInstances.setProperty(index, "scaleX", row.scaleX * scaleRatio.x)
             sceneInstances.setProperty(index, "scaleY", row.scaleY * scaleRatio.y)
             sceneInstances.setProperty(index, "scaleZ", row.scaleZ * scaleRatio.z)
-            sceneInstances.setProperty(index, "instanceVisible", modelVisible)
         }
-        if (!restoringInstanceState)
-            markProjectDirty()
+        markProjectDirty()
     }
 
     function setInstanceSelected(index) {

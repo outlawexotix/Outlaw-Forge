@@ -1,5 +1,12 @@
 #include "../src/NativeProjectStore.h"
 #include "../src/MeshGeometry.h"
+#include "../src/NativeMeshOperations.h"
+#include "../src/NativeUpdater.h"
+
+#include <QQmlApplicationEngine>
+#include <QGuiApplication>
+#include <QQmlContext>
+#include <QQuickStyle>
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -118,6 +125,69 @@ class NativeProjectStoreTests : public QObject
     Q_OBJECT
 
 private slots:
+    void workbenchScene_data()
+    {
+        QTest::addColumn<QString>("action");
+        QTest::newRow("repair retains other models") << "w.setInstanceSelected(0); w.repairSelectedMesh()";
+        QTest::newRow("orient retains other models") << "w.setInstanceSelected(0); w.startAutoOrient()";
+        QTest::newRow("save again") << "w.saveCurrentNativeProject()";
+        QTest::newRow("mixed visibility") << "w.modelVisible = false; w.selectAllInstances();"
+                                            "w.modelOffset = w.modelScale; w.saveCurrentNativeProject()";
+        QTest::newRow("reopen and extend") << "w.commitNativeProject(w.stageNativeProject(folder))";
+        QTest::newRow("union") << "w.selectAllInstances(); w.openBooleanDialog(); w.applyBooleanOperation()";
+    }
+
+    void workbenchScene()
+    {
+        QFETCH(QString, action);
+        QTemporaryDir temporary;
+        QVERIFY(temporary.isValid());
+        const auto mesh = temporary.filePath("solid.obj");
+        QFile solid(mesh);
+        QVERIFY(solid.open(QIODevice::WriteOnly));
+        const QByteArray tetrahedron = "v 0 0 0\nv 2 0 0\nv 0 2 0\nv 0 0 2\n"
+                                       "f 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
+        QCOMPARE(solid.write(tetrahedron), tetrahedron.size());
+        solid.close();
+        NativeMeshOperations operations;
+        NativeUpdater updater;
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("meshOperations", &operations);
+        engine.rootContext()->setContextProperty("nativeUpdater", &updater);
+        engine.load(QUrl::fromLocalFile(QFINDTESTDATA("../qml/Main.qml")));
+        QCOMPARE(engine.rootObjects().size(), 1);
+        auto *window = engine.rootObjects().first();
+        engine.globalObject().setProperty("w", engine.newQObject(window));
+        engine.globalObject().setProperty("mesh", engine.toScriptValue(QUrl::fromLocalFile(mesh)));
+        engine.globalObject().setProperty("folder", engine.toScriptValue(
+            QUrl::fromLocalFile(temporary.filePath("Project With Spaces.oforge"))));
+        const auto setup = engine.evaluate("w.performMeshImport(mesh, false); w.performMeshImport(mesh, false);"
+                                           "w.saveNativeProject(folder).folder.endsWith('Project With Spaces.oforge')");
+        QVERIFY2(setup.isBool() && setup.toBool(), qPrintable(setup.toString()));
+        const auto result = engine.evaluate(action);
+        QVERIFY2(!result.isError(), qPrintable(result.toString()));
+        if (action.contains("applyBooleanOperation")) {
+            QVERIFY(result.toBool());
+            QTRY_VERIFY_WITH_TIMEOUT(!operations.busy(), 10000);
+            QCOMPARE(engine.evaluate("w.projectSceneDocument().instances.length").toInt(), 1);
+            QCOMPARE(engine.evaluate("w.selectedGeometry().triangleCount").toInt(), 8);
+            return;
+        }
+        QCOMPARE(engine.evaluate("w.projectSceneDocument().instances.length").toInt(), 2);
+        if (action.contains("selectAllInstances")) {
+            QVERIFY(!engine.evaluate("w.projectSceneDocument().instances[1].instanceVisible").toBool());
+            QVERIFY(!window->property("projectDirty").toBool());
+        }
+        if (action.startsWith("w.commitNativeProject")) {
+            QVERIFY(result.toBool());
+            QCOMPARE(window->property("nextGeometryId").toInt(), 2);
+            QCOMPARE(window->property("nextSceneInstanceId").toInt(), 3);
+            const auto extended = engine.evaluate("w.performMeshImport(mesh, false); w.saveNativeProject(folder).ok");
+            QVERIFY2(extended.isBool() && extended.toBool(), qPrintable(extended.toString()));
+            QCOMPARE(engine.evaluate("w.projectSceneDocument().instances.length").toInt(), 3);
+        }
+    }
+
     void saveAndLoadRoundTripsSceneAndReusesIdenticalGeometryAssets()
     {
         QTemporaryDir temporary;
@@ -345,5 +415,13 @@ private slots:
     }
 };
 
-QTEST_GUILESS_MAIN(NativeProjectStoreTests)
+int main(int argc, char **argv)
+{
+    QGuiApplication app(argc, argv);
+    QQuickStyle::setStyle("Basic");
+    qmlRegisterType<MeshGeometry>("OutlawForge.NativeTypes", 1, 0, "MeshGeometry");
+    qmlRegisterType<NativeProjectStore>("OutlawForge.NativeTypes", 1, 0, "NativeProjectStore");
+    NativeProjectStoreTests tests;
+    return QTest::qExec(&tests, argc, argv);
+}
 #include "NativeProjectStoreTests.moc"
