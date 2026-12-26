@@ -1,5 +1,13 @@
 # Native Viewport Changelog
 
+## 0.1.2
+
+- Keep other models in the scene when using Repair or Auto Orient on the first model.
+- Fix errors when saving and reopening projects, including folders with spaces in their names.
+- Preserve hidden models during group transforms and saves.
+- Give newly added models unique IDs after reopening a project.
+- Show the release version in the Windows installer's file properties.
+
 ## 0.1.1
 
 - Run Boolean operations and simplification in the background with progress and cancellation.

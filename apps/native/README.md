@@ -28,7 +28,7 @@ Build the x64 application into a clean runtime output directory using
 the compiler runtime beside the executable. Compile the installer with Inno Setup 6:
 
 ```powershell
-ISCC.exe /DAppVersion=0.1.0 '/DPayload=C:\path\to\deployed-runtime' '/OC:\path\to\output' apps/native/installer/OutlawForgeNative.iss
+ISCC.exe /DAppVersion=0.1.2 '/DPayload=C:\path\to\deployed-runtime' '/OC:\path\to\output' apps/native/installer/OutlawForgeNative.iss
 ```
 
 Use the version in `CMakeLists.txt` for `AppVersion`. Publish the installer
@@ -69,3 +69,5 @@ powershell -ExecutionPolicy Bypass -File apps/native/tests/verify-native-distrib
 powershell -ExecutionPolicy Bypass -File apps/native/tests/verify-native-distribution.ps1 -Mode Release
 powershell -ExecutionPolicy Bypass -File apps/native/tests/verify-native-distribution.ps1 -Mode Installer -InstallerPath <path-to-installer.exe>
 ```
+
+Add `-PreviousInstallerPath <older-installer.exe>` to test an in-place upgrade instead of reinstalling the same build. The check verifies that Windows registers the newer version and the installed executable changes.

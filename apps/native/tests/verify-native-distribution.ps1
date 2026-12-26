@@ -3,7 +3,8 @@ param(
     [ValidateSet('Release', 'Installer', 'Offline', 'All')]
     [string]$Mode,
 
-    [string]$InstallerPath
+    [string]$InstallerPath,
+    [string]$PreviousInstallerPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -73,6 +74,11 @@ function Test-InstallerLifecycle {
     Assert-True (-not [string]::IsNullOrWhiteSpace($InstallerPath)) 'Pass -InstallerPath pointing to the built Inno Setup installer.'
     $resolvedInstaller = (Resolve-Path -LiteralPath $InstallerPath).Path
     Assert-True ((Get-Item -LiteralPath $resolvedInstaller).Length -le $maxInstallerBytes) 'Installer exceeds the updater maximum size.'
+    $firstInstaller = $resolvedInstaller
+    if ($PreviousInstallerPath) {
+        $firstInstaller = (Resolve-Path -LiteralPath $PreviousInstallerPath).Path
+        Assert-True ($firstInstaller -ne $resolvedInstaller) 'Choose a different installer for the previous version.'
+    }
 
     # /DIR redirects files only. The production AppId and shortcut are per user.
     $registration = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\OutlawForgeNative_is1'
@@ -83,17 +89,27 @@ function Test-InstallerLifecycle {
     $installDir = Join-Path $root 'install'
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
     try {
-        Invoke-Installer $resolvedInstaller $installDir
+        Invoke-Installer $firstInstaller $installDir
         $installedExe = Join-Path $installDir $executableName
         $uninstaller = Join-Path $installDir 'unins000.exe'
         Assert-True (Test-Path -LiteralPath $installedExe -PathType Leaf) 'First install did not place the native executable in the requested directory.'
         Assert-True (Test-Path -LiteralPath $uninstaller -PathType Leaf) 'First install did not register an uninstall executable.'
         Write-Output 'PASS installer first install: executable and uninstaller are present.'
+        $firstVersion = (Get-ItemProperty -LiteralPath $registration).DisplayVersion
+        $firstHash = (Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash
 
         Invoke-Installer $resolvedInstaller $installDir
         Assert-True (Test-Path -LiteralPath $installedExe -PathType Leaf) 'Reinstall/upgrade removed the native executable.'
         Assert-True (Test-Path -LiteralPath $uninstaller -PathType Leaf) 'Reinstall/upgrade removed the uninstaller.'
-        Write-Output 'PASS installer in-place reinstall: application remains installed.'
+        $installedVersion = (Get-ItemProperty -LiteralPath $registration).DisplayVersion
+        if ($PreviousInstallerPath) {
+            Assert-True ([version]$installedVersion -gt [version]$firstVersion) 'Windows did not register a newer app version.'
+            Assert-True ((Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -ne $firstHash) 'Upgrade left the old executable in place.'
+            Assert-True ((Split-Path -Leaf $resolvedInstaller) -ceq "OutlawForgeNative-$installedVersion-win-x64-Setup.exe") 'Registered version differs from the installer filename.'
+            Write-Output "PASS in-place upgrade from $firstVersion to $installedVersion with a new executable."
+        } else {
+            Write-Output 'PASS installer in-place reinstall: application remains installed.'
+        }
 
         $uninstallProcess = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -WindowStyle Hidden -Wait -PassThru
         if ($uninstallProcess.ExitCode -ne 0) { throw "Uninstaller exited with code $($uninstallProcess.ExitCode)." }

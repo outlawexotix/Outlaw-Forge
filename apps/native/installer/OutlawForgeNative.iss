@@ -9,6 +9,8 @@
 AppId=OutlawForgeNative
 AppName=Outlaw Forge Native
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}.0
+VersionInfoProductVersion={#AppVersion}.0
 AppPublisher=Outlaw Exotix
 DefaultDirName={localappdata}\Programs\Outlaw Forge Native
 DefaultGroupName=Outlaw Forge Native
